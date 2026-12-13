@@ -1,229 +1,315 @@
+
 import cv2
 import numpy as np
 import mediapipe as mp
 import tkinter as tk
-from tkinter import Label
+from tkinter import Label, messagebox
 from PIL import Image, ImageTk
-import sys
 
-# Initialize Mediapipe components
-mp_face_mesh = mp.solutions.face_mesh
-face_mesh = mp_face_mesh.FaceMesh(
-    static_image_mode=False, 
-    max_num_faces=1, 
-    refine_landmarks=True
-)
 
-# Thresholds
-EAR_THRESHOLD = 0.2
-MAR_THRESHOLD = 0.4 
+# Detection settings
+EAR_THRESHOLD = 0.20
+MAR_THRESHOLD = 0.40
 CONSEC_FRAMES = 5
+YAWN_CONSEC_FRAMES = 3
 
-# Counters
-frame_count = 0
-yawn_count = 0
-eye_closed_count = 0
-yawn_times = 0
-rectangle_count = 0  # Track rectangle count
-
-# Indices for landmarks
-left_eye_indices = [33, 160, 158, 133, 153, 144]
-right_eye_indices = [362, 385, 387, 263, 373, 380]
-# corners and mid-points of lips
-mouth_indices = [61, 291, 13, 14]
-
-# Calculate EAR (Eye Aspect Ratio)
-def calculate_EAR(landmarks, indices, frame_width, frame_height):
-    eye = np.array([(landmarks[i].x * frame_width, landmarks[i].y * frame_height) for i in indices])
-    hor_distance = np.linalg.norm(eye[0] - eye[3])
-    ver_distance1 = np.linalg.norm(eye[1] - eye[5])
-    ver_distance2 = np.linalg.norm(eye[2] - eye[4])
-    return (ver_distance1 + ver_distance2) / (2.0 * hor_distance)
-
-# Calculate MAR (Mouth Aspect Ratio)
-def calculate_MAR(landmarks, indices, frame_width, frame_height):
-    # Get mouth landmarks
-    mouth = np.array([(landmarks[i].x * frame_width, landmarks[i].y * frame_height) for i in indices])
-    # Horizontal distance (corners of the mouth)
-    hor_distance = np.linalg.norm(mouth[0] - mouth[1])
-    # Vertical distance (upper lip to lower lip)
-    ver_distance = np.linalg.norm(mouth[2] - mouth[3])
-    return ver_distance / hor_distance
+LEFT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
+MOUTH_INDICES = [61, 291, 13, 14]
 
 
-# Create a Tkinter window
-window = tk.Tk()
-window.title("Driver Drowsiness and Yawning Detection")  # Title at the top
+def calculate_ear(landmarks, indices, width, height):
+    eye = np.array([
+        (landmarks[i].x * width, landmarks[i].y * height)
+        for i in indices
+    ])
 
-# Set the background color of the window
-window.configure(bg="lightblue")
+    horizontal = np.linalg.norm(eye[0] - eye[3])
+    if horizontal == 0:
+        return 0.0
 
-# Create a frame for status and counts
-status_frame = tk.Frame(window, bg="lightblue")
-status_frame.pack(pady=10)
+    vertical1 = np.linalg.norm(eye[1] - eye[5])
+    vertical2 = np.linalg.norm(eye[2] - eye[4])
 
-# Title Label
-title_label = Label(status_frame, text="Driver Drowsiness and Yawning Detection", font=("Helvetica", 16), bg="lightblue")
-title_label.grid(row=0, column=0, pady=10)
+    return (vertical1 + vertical2) / (2.0 * horizontal)
 
-# Status label
-status_label = Label(status_frame, text="Status: Waiting for detection...", font=("Helvetica", 14), bg="lightblue")
-status_label.grid(row=1, column=0)
 
-# Eye closed count label
-eye_closed_label = Label(status_frame, text="Eye Closed Count: 0", font=("Helvetica", 12), bg="lightblue")
-eye_closed_label.grid(row=2, column=0)
+def calculate_mar(landmarks, indices, width, height):
+    mouth = np.array([
+        (landmarks[i].x * width, landmarks[i].y * height)
+        for i in indices
+    ])
 
-# Yawn count label
-yawn_label = Label(status_frame, text="Yawning Count: 0", font=("Helvetica", 12), bg="lightblue")
-yawn_label.grid(row=3, column=0)
+    horizontal = np.linalg.norm(mouth[0] - mouth[1])
+    if horizontal == 0:
+        return 0.0
 
-# Create a frame for the Start/Stop Button
-button_frame = tk.Frame(window, bg="lightblue")
-button_frame.pack(pady=10)
+    vertical = np.linalg.norm(mouth[2] - mouth[3])
+    return vertical / horizontal
 
-# Start/Stop Button
-start_button_text = tk.StringVar()
-start_button_text.set("Start Live")
 
-def toggle_live_detection():
-    global is_live
-    if is_live:
-        is_live = False
-        start_button_text.set("Start Live")
-    else:
-        is_live = True
-        start_button_text.set("Stop Live")
-        
-start_button = tk.Button(button_frame, textvariable=start_button_text, command=toggle_live_detection, font=("Helvetica", 14), bg="lightgreen")
-start_button.pack()
+class DrowsinessApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Driver Drowsiness and Yawning Detection")
+        self.root.configure(bg="lightblue")
+        self.root.protocol("WM_DELETE_WINDOW", self.close_application)
 
-# Exit Button
-def exit_application():
-    cap.release()
-    cv2.destroyAllWindows()
-    window.quit()
+        self.cap = None
+        self.face_mesh = None
+        self.is_live = False
+        self.after_id = None
 
-exit_button = tk.Button(button_frame, text="Exit", command=exit_application, font=("Helvetica", 14), bg="red")
-exit_button.pack(pady=5)
+        self.eye_frames = 0
+        self.yawn_frames = 0
+        self.eye_count = 0
+        self.yawn_count = 0
+        self.eye_counted = False
+        self.yawn_counted = False
 
-# Initialize camera
-cap = cv2.VideoCapture(0)
+        frame = tk.Frame(root, bg="lightblue")
+        frame.pack(pady=10)
 
-# Flag for live detection
-is_live = False
+        Label(
+            frame,
+            text="Driver Drowsiness and Yawning Detection",
+            font=("Helvetica", 16, "bold"),
+            bg="lightblue"
+        ).pack(pady=8)
 
-# Function to update the live image in Tkinter
-def update_frame(frame):
-    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    im_pil = Image.fromarray(frame_rgb)
-    imgtk = ImageTk.PhotoImage(image=im_pil)
-    video_label.imgtk = imgtk
-    video_label.configure(image=imgtk)
+        self.status_label = Label(
+            frame,
+            text="Status: Click Start Live",
+            font=("Helvetica", 13),
+            bg="lightblue"
+        )
+        self.status_label.pack(pady=4)
 
-# Create a label to display the video stream
-video_label = Label(window)
-video_label.pack(pady=10)
+        self.eye_label = Label(
+            frame, text="Eye-closure events: 0",
+            font=("Helvetica", 12), bg="lightblue"
+        )
+        self.eye_label.pack()
 
-# Main loop
-while True:
-    if is_live:
-        success, frame = cap.read()
-        if not success or frame is None:
-            print("Warning: Empty or invalid frame. Skipping...")
-            sys.exit(1)
+        self.yawn_label = Label(
+            frame, text="Yawning events: 0",
+            font=("Helvetica", 12), bg="lightblue"
+        )
+        self.yawn_label.pack()
+
+        self.video_label = Label(root, bg="black")
+        self.video_label.pack(padx=10, pady=10)
+
+        buttons = tk.Frame(root, bg="lightblue")
+        buttons.pack(pady=10)
+
+        self.start_button = tk.Button(
+            buttons, text="Start Live",
+            command=self.toggle_detection,
+            font=("Helvetica", 12), bg="lightgreen", width=12
+        )
+        self.start_button.grid(row=0, column=0, padx=5)
+
+        tk.Button(
+            buttons, text="Exit",
+            command=self.close_application,
+            font=("Helvetica", 12), bg="tomato", width=12
+        ).grid(row=0, column=1, padx=5)
+
+    def toggle_detection(self):
+        if self.is_live:
+            self.stop_detection()
+        else:
+            self.start_detection()
+
+    def start_detection(self):
+        self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+
+        if not self.cap.isOpened():
+            self.cap.release()
+            self.cap = cv2.VideoCapture(0)
+
+        if not self.cap.isOpened():
+            self.cap.release()
+            self.cap = None
+            messagebox.showerror(
+                "Camera Error",
+                "Cannot open webcam. Close other camera apps "
+                "and check Windows camera permissions."
+            )
+            return
 
         try:
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = face_mesh.process(rgb_frame)
-            frame_height, frame_width, _ = frame.shape
+            self.face_mesh = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5
+            )
+        except Exception as error:
+            self.cap.release()
+            self.cap = None
+            messagebox.showerror("MediaPipe Error", str(error))
+            return
 
-            if results.multi_face_landmarks:
-                for face_landmarks in results.multi_face_landmarks:
-                    # EAR Calculation
-                    left_EAR = calculate_EAR(face_landmarks.landmark, left_eye_indices, frame_width, frame_height)
-                    right_EAR = calculate_EAR(face_landmarks.landmark, right_eye_indices, frame_width, frame_height)
-                    EAR = (left_EAR + right_EAR) / 2.0
+        self.is_live = True
+        self.start_button.config(text="Stop Live")
+        self.update_frame()
 
-                    # MAR Calculation
-                    MAR = calculate_MAR(face_landmarks.landmark, mouth_indices, frame_width, frame_height)
+    def stop_detection(self):
+        self.is_live = False
 
+        if self.after_id is not None:
+            self.root.after_cancel(self.after_id)
+            self.after_id = None
 
-                    # Set font properties for text
-                    font = cv2.FONT_HERSHEY_SIMPLEX
-                    font_scale = 0.7
-                    font_thickness = 2
-                    color_active = (0, 255, 0)  # Green for active
-                    color_drowsy = (0, 0, 255)  # Red for drowsy
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
 
-                    # Text y-offset for multiple lines
-                    text_y = 40
-                    status = None  # Variable to track the current status
+        if self.face_mesh is not None:
+            self.face_mesh.close()
+            self.face_mesh = None
 
-                    # Check drowsiness (eye closed)
-                    if EAR < EAR_THRESHOLD:
-                        frame_count += 1
-                        if frame_count >= CONSEC_FRAMES:
-                            status = "DROWSY - Eyes Closed!"
-                            eye_closed_count += 1
-                            eye_closed_label.config(text=f"Eye Closed Count: {eye_closed_count}")
-                            cv2.putText(frame, status, (10, text_y), font, font_scale, color_drowsy, font_thickness)
-                            text_y += 30
-                    else:
-                        frame_count = 0
+        self.start_button.config(text="Start Live")
+        self.status_label.config(text="Status: Detection stopped")
 
-                    # Check yawning
-                    if MAR > MAR_THRESHOLD:
-                        yawn_count += 1
-                        if yawn_count >= 3:
-                            status = "DROWSY - Yawning!"
-                            yawn_times += 1
-                            yawn_label.config(text=f"Yawning Count: {yawn_times}")
-                            cv2.putText(frame, status, (10, text_y), font, font_scale, color_drowsy, font_thickness)
-                            text_y += 30
-                    else:
-                        yawn_count = 0
+    def update_frame(self):
+        if not self.is_live or self.cap is None:
+            return
 
-                    # If no drowsiness is detected, display "Active"
-                    if status is None:
-                        status = "Active"
-                        cv2.putText(frame,f"Status: {status}", (10, text_y), font, font_scale, color_active, font_thickness)
+        success, frame = self.cap.read()
 
-                    # Update the GUI label
-                    status_label.config(text=f"Status: {status}")
+        if not success or frame is None:
+            self.stop_detection()
+            messagebox.showwarning(
+                "Camera Error", "Unable to read webcam frames."
+            )
+            return
 
-                    # Draw landmarks
-                    for idx in left_eye_indices + right_eye_indices + mouth_indices:
-                        x = int(face_landmarks.landmark[idx].x * frame_width)
-                        y = int(face_landmarks.landmark[idx].y * frame_height)
-                        cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
+        frame = cv2.flip(frame, 1)
+        height, width = frame.shape[:2]
 
-                    # Draw rectangles
-                    for face_landmarks in results.multi_face_landmarks:
-                        x_min = int(min([p.x for p in face_landmarks.landmark]) * frame_width)
-                        x_max = int(max([p.x for p in face_landmarks.landmark]) * frame_width)
-                        y_min = int(min([p.y for p in face_landmarks.landmark]) * frame_height)
-                        y_max = int(max([p.y for p in face_landmarks.landmark]) * frame_height)
-                        cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 0,255), 2)
-                        rectangle_count += 1
-                        title_label.config(text=f"Driver Drowsiness and Yawning Detection")
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.face_mesh.process(rgb)
 
+        status = "Active"
+        color = (0, 180, 0)
+
+        if results.multi_face_landmarks:
+            landmarks = results.multi_face_landmarks[0].landmark
+
+            left_ear = calculate_ear(
+                landmarks, LEFT_EYE_INDICES, width, height
+            )
+            right_ear = calculate_ear(
+                landmarks, RIGHT_EYE_INDICES, width, height
+            )
+            ear = (left_ear + right_ear) / 2.0
+
+            mar = calculate_mar(
+                landmarks, MOUTH_INDICES, width, height
+            )
+
+            # Eye-closure detection
+            if ear < EAR_THRESHOLD:
+                self.eye_frames += 1
+
+                if (
+                    self.eye_frames >= CONSEC_FRAMES
+                    and not self.eye_counted
+                ):
+                    self.eye_count += 1
+                    self.eye_counted = True
             else:
-                status_label.config(text="Status: No Face Detected")
+                self.eye_frames = 0
+                self.eye_counted = False
 
-            # Update the Tkinter window with the new frame
-            update_frame(frame)
+            # Yawning detection
+            if mar > MAR_THRESHOLD:
+                self.yawn_frames += 1
 
-        except Exception as e:
-            break
-    try:
-        window.update()
-        # Exit condition for the application
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            exit_application()
-    except:
-        pass
-    
-cap.release()
-cv2.destroyAllWindows()
-window.quit()
+                if (
+                    self.yawn_frames >= YAWN_CONSEC_FRAMES
+                    and not self.yawn_counted
+                ):
+                    self.yawn_count += 1
+                    self.yawn_counted = True
+            else:
+                self.yawn_frames = 0
+                self.yawn_counted = False
+
+            if self.eye_frames >= CONSEC_FRAMES:
+                status = "DROWSY - Eyes Closed!"
+                color = (0, 0, 255)
+            elif self.yawn_frames >= YAWN_CONSEC_FRAMES:
+                status = "Possible Yawn Detected"
+                color = (0, 0, 255)
+
+            # Draw a face rectangle
+            xs = [p.x for p in landmarks]
+            ys = [p.y for p in landmarks]
+
+            x1 = max(0, int(min(xs) * width))
+            x2 = min(width - 1, int(max(xs) * width))
+            y1 = max(0, int(min(ys) * height))
+            y2 = min(height - 1, int(max(ys) * height))
+
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+
+            # Draw eye and mouth points
+            for index in (
+                LEFT_EYE_INDICES + RIGHT_EYE_INDICES + MOUTH_INDICES
+            ):
+                x = int(landmarks[index].x * width)
+                y = int(landmarks[index].y * height)
+                cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
+
+            cv2.putText(
+                frame, f"EAR: {ear:.2f}  MAR: {mar:.2f}",
+                (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                0.65, (255, 255, 0), 2
+            )
+        else:
+            status = "No Face Detected"
+            color = (0, 165, 255)
+            self.eye_frames = 0
+            self.yawn_frames = 0
+            self.eye_counted = False
+            self.yawn_counted = False
+
+        cv2.putText(
+            frame, status, (10, 60),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2
+        )
+
+        self.status_label.config(text=f"Status: {status}")
+        self.eye_label.config(
+            text=f"Eye-closure events: {self.eye_count}"
+        )
+        self.yawn_label.config(
+            text=f"Yawning events: {self.yawn_count}"
+        )
+
+        # Show webcam video in Tkinter
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(frame_rgb)
+        image.thumbnail((800, 600))
+        photo = ImageTk.PhotoImage(image=image)
+
+        self.video_label.configure(image=photo)
+        self.video_label.image = photo
+
+        if self.is_live:
+            self.after_id = self.root.after(15, self.update_frame)
+
+    def close_application(self):
+        self.stop_detection()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = DrowsinessApp(root)
+    root.mainloop()
